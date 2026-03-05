@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>RSSI 定位轨迹</title>
+  <style>
+    html,body,#cesiumContainer{width:100%;height:100%;margin:0;padding:0;overflow:hidden;}
+    .hud{
+      position:absolute;left:12px;top:12px;z-index:10;
+      background:rgba(0,0,0,.45);color:#fff;padding:10px 12px;border-radius:10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size:12px;line-height:1.4;
+    }
+  </style>
+  <link rel="stylesheet" href="https://unpkg.com/cesium@1.116.0/Build/Cesium/Widgets/widgets.css"/>
+  <script src="https://unpkg.com/cesium@1.116.0/Build/Cesium/Cesium.js"></script>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="hud" id="hud">waiting...</div>
+
+<script>
+  // ====== Cesium init ======
+  Cesium.Ion.defaultAccessToken = window.CESIUM_TOKEN || ""; // token 可由 Qt 注入
+  const viewer = new Cesium.Viewer('cesiumContainer', {
+    shouldAnimate: true,
+    timeline: false,
+    animation: false,
+    geocoder: false,
+    homeButton: false,
+    sceneModePicker: false,
+    baseLayerPicker: true,
+    navigationHelpButton: false,
+    fullscreenButton: false
+  });
+
+  viewer.scene.globe.depthTestAgainstTerrain = false; // keep markers visible
+
+  // ====== Trajectory layer ======
+  // Requirement: only keep latest 300 points; older points gradually disappear.
+  const MAX_POINTS = 300;
+  let trailVisible = true;
+  window.setTrailVisible = function(v){
+    trailVisible = !!v;
+    try{
+      if(!trailVisible){
+        if(window.__targets){
+          for(const k in window.__targets){
+            const t = window.__targets[k];
+            try{ t.trail.removeAll(); }catch(e){}
+            try{ t.trailLine.polyline.positions = []; }catch(e){}
+          }
+        } else {
+          try{ trail.removeAll(); }catch(e){}
+          try{ trailLine.polyline.positions = []; }catch(e){}
+        }
+      }
+    }catch(e){}
+  };
+const FOLLOW_HEIGHT_M = 250; // approx zoom level 19 (adjust 150~400 if needed)
+  let lla_list = [];    // {lat,lon,alt}
+
+  // current point (highlight)
+  const curPoint = viewer.entities.add({
+    position: Cesium.Cartesian3.fromDegrees(0,0,0),
+    point: {
+      pixelSize: 14,
+      color: Cesium.Color.RED,
+      outlineColor: Cesium.Color.WHITE,
+      outlineWidth: 3,
+      heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY
+    }
+  });
+
+  // trail points with per-point alpha
+  const trail = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection());
+  // trail polyline (more visible than points on some backgrounds)
+  const trailLine = viewer.entities.add({
+    polyline: {
+      positions: [],
+      width: 3,
+      material: Cesium.Color.YELLOW.withAlpha(0.9),
+      clampToGround: true
+    }
+  });
+
+  function redrawTrail(){
+    trail.removeAll();
+    const n = lla_list.length;
+    for (let i=0;i<n;i++){
+      const p = lla_list[i];
+      // older points more transparent (fade tail)
+      const t = n<=1 ? 1.0 : (i/(n-1));
+      const alpha = 0.08 + 0.92 * t; // keep faint tail
+      trail.add({
+        position: Cesium.Cartesian3.fromDegrees(p.lon, p.lat, p.alt),
+        pixelSize: 8,
+        color: Cesium.Color.RED.withAlpha(alpha),
+        disableDepthTestDistance: Number.POSITIVE_INFINITY
+      });
+    }
+  }
+
+  function updateHud(lat, lon, alt, envId){
+    document.getElementById("hud").innerText =
+      `ENV: ${envId}\nlat: ${lat.toFixed(7)}\nlon: ${lon.toFixed(7)}\nalt: ${alt.toFixed(2)} m\npoints: ${lla_list.length}`;
+  }
+
+  // Called from Qt: updateTrajectory({env_id, lat, lon, alt})
+  window.updateTrajectory = function(msg){
+    const lat = msg.lat, lon = msg.lon, alt = msg.alt;
+    const envId = msg.env_id || "-";
+    const targetId = (msg.target_id || msg.ssid || "default").toString();
+
+    if (!window.__targets) window.__targets = {};
+    const T = window.__targets;
+
+    function hashColor(id){
+      // deterministic pseudo-random color from id
+      let h = 0;
+      for (let i=0;i<id.length;i++){ h = (h*31 + id.charCodeAt(i)) >>> 0; }
+      const r = ((h>>16)&255)/255.0, g=((h>>8)&255)/255.0, b=(h&255)/255.0;
+      // keep bright
+      return new Cesium.Color(0.3+0.7*r, 0.3+0.7*g, 0.3+0.7*b, 1.0);
+    }
+
+    function getTarget(id){
+      if (T[id]) return T[id];
+      const color = (id==="default") ? Cesium.Color.RED : hashColor(id);
+      const curPoint = viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(lon, lat, alt),
+        point: {
+          pixelSize: 14,
+          color: color,
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 3,
+          heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY
+        }
+      });
+      const trail = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection());
+      const trailLine = viewer.entities.add({
+        polyline: {
+          positions: [],
+          width: 3,
+          material: color.withAlpha(0.9),
+          clampToGround: true
+        }
+      });
+      T[id] = {id, color, curPoint, trail, trailLine, lla_list: []};
+      return T[id];
+    }
+
+    const t = getTarget(targetId);
+    t.curPoint.position = Cesium.Cartesian3.fromDegrees(lon, lat, alt);
+
+    // push + strict window
+    t.lla_list.push({lat, lon, alt});
+    if (t.lla_list.length > MAX_POINTS){
+      t.lla_list.splice(0, t.lla_list.length - MAX_POINTS);
+    }
+
+    // redraw for this target
+    if (trailVisible){
+      t.trail.removeAll();
+      const n = t.lla_list.length;
+      for (let i=0;i<n;i++){
+        const p = t.lla_list[i];
+        const alpha = Math.max(0.08, (i+1)/n);
+        t.trail.add({
+          position: Cesium.Cartesian3.fromDegrees(p.lon, p.lat, 0),
+          pixelSize: 8,
+          color: t.color.withAlpha(alpha),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY
+        });
+      }
+      t.trailLine.polyline.positions = t.lla_list.map(p => Cesium.Cartesian3.fromDegrees(p.lon, p.lat, 0));
+    } else {
+      t.trail.removeAll();
+      t.trailLine.polyline.positions = [];
+    }
+
+    // camera follow: follow the most recently updated target
+    const H = (window.FOLLOW_HEIGHT_M || 250);
+    viewer.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(lon, lat, H),
+      orientation: { heading: viewer.camera.heading, pitch: viewer.camera.pitch, roll: 0.0 }
+    });
+
+    updateHud(lat, lon, alt, envId + " / " + targetId);
+  }
+</script>
+</body>
+</html>
